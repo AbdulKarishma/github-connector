@@ -1,119 +1,169 @@
 """
 GitHub API Client
-Handles all interactions with GitHub's REST API
+Handles all HTTP interactions with GitHub's REST API.
+Separates API communication logic from the web layer.
 """
 import requests
 from typing import Dict, List, Optional, Any
 from config import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class GitHubClient:
-    """Client for interacting with GitHub API"""
+    """
+    Wrapper around GitHub REST API v3.
     
+    All methods return clean, simplified dictionaries — not raw GitHub responses.
+    This ensures our API consumers get consistent, minimal data structures.
+    """
+
     def __init__(self):
-        """Initialize the GitHub client with authentication headers"""
         self.base_url = settings.GITHUB_API_BASE_URL
         self.headers = {
             "Authorization": f"token {settings.GITHUB_TOKEN}",
-            "Accept": "application/vnd.github.v3+json"
+            "Accept": "application/vnd.github.v3+json",
+            "X-GitHub-Api-Version": "2022-11-28"
         }
-    
+
+    # ==================== PRIVATE HELPERS ====================
+
     def _make_request(
-        self, 
-        method: str, 
-        endpoint: str, 
+        self,
+        method: str,
+        endpoint: str,
+        params: Optional[Dict] = None,
         data: Optional[Dict] = None
-    ) -> Dict[str, Any]:
+    ) -> Any:
         """
-        Make an HTTP request to GitHub API
+        Core HTTP request method used by all public methods.
         
         Args:
-            method: HTTP method (GET, POST, etc.)
-            endpoint: API endpoint (e.g., '/users/octocat/repos')
-            data: Optional JSON data for POST requests
+            method:   HTTP verb (GET, POST, PATCH, etc.)
+            endpoint: GitHub API path e.g. '/users/octocat/repos'
+            params:   Query parameters dict (replaces manual string building)
+            data:     JSON body for POST/PATCH requests
             
         Returns:
-            JSON response from GitHub API
-            
+            Parsed JSON response
+
         Raises:
-            requests.exceptions.RequestException: If API request fails
+            Exception: Wraps HTTP errors with descriptive messages
         """
         url = f"{self.base_url}{endpoint}"
-        
+
         try:
             response = requests.request(
                 method=method,
                 url=url,
                 headers=self.headers,
+                params=params,        #  Use params dict instead of manual ?key=val strings
                 json=data,
                 timeout=10
             )
-            
-            # Raise exception for bad status codes (4xx, 5xx)
             response.raise_for_status()
             
-            return response.json()
+            # Handle 204 No Content (no body to parse)
+            if response.status_code == 204:
+                return {}
             
+            return response.json()
+
         except requests.exceptions.HTTPError as e:
-            # Handle HTTP errors (401, 404, etc.)
-            error_msg = f"GitHub API Error: {e.response.status_code}"
-            if e.response.text:
-                error_msg += f" - {e.response.json().get('message', e.response.text)}"
-            raise Exception(error_msg)
+            status_code = e.response.status_code
+            try:
+                github_message = e.response.json().get("message", e.response.text)
+            except Exception:
+                github_message = e.response.text
+            
+            raise Exception(f"GitHub API Error {status_code}: {github_message}")
+
+        except requests.exceptions.Timeout:
+            raise Exception("Request timed out. GitHub API did not respond in time.")
+
+        except requests.exceptions.ConnectionError:
+            raise Exception("Network error. Could not connect to GitHub API.")
+
         except requests.exceptions.RequestException as e:
-            # Handle network errors
-            raise Exception(f"Request failed: {str(e)}")
-    
-    # ==================== FETCH REPOSITORIES ====================
-    
+            raise Exception(f"Unexpected request error: {str(e)}")
+
+    # ==================== USER ====================
+
+    def get_authenticated_user(self) -> Dict:
+        """
+        Fetch profile of the authenticated user (token owner).
+        
+        Note: 'name', 'email', 'bio' will be null if the user hasn't
+        filled them in on their GitHub profile. Email also requires
+        'user:email' scope on the Personal Access Token.
+        
+        Returns:
+            Dict with user profile fields
+        """
+        user = self._make_request("GET", "/user")
+
+        return {
+            "username": user["login"],
+            "name": user.get("name"),               # null if not set on profile
+            "email": user.get("email"),             # null if private or PAT lacks user:email scope
+            "bio": user.get("bio"),                 # null if not set on profile
+            "public_repos": user["public_repos"],
+            "followers": user["followers"],
+            "following": user["following"],
+            "created_at": user["created_at"],
+            "profile_url": user["html_url"]
+        }
+
+    # ==================== REPOSITORIES ====================
+
     def get_user_repos(self, username: str) -> List[Dict]:
         """
-        Fetch all repositories for a GitHub user
+        Fetch all public repositories for a GitHub user.
         
         Args:
             username: GitHub username
             
         Returns:
-            List of repository objects
+            List of simplified repository objects
         """
-        endpoint = f"/users/{username}/repos"
-        repos = self._make_request("GET", endpoint)
-        
-        # Return simplified repo information
+        repos = self._make_request("GET", f"/users/{username}/repos")
+
         return [
             {
                 "name": repo["name"],
                 "full_name": repo["full_name"],
-                "description": repo["description"],
+                "description": repo.get("description"),
                 "url": repo["html_url"],
                 "stars": repo["stargazers_count"],
                 "forks": repo["forks_count"],
-                "language": repo["language"],
+                "language": repo.get("language"),
                 "created_at": repo["created_at"],
                 "updated_at": repo["updated_at"]
             }
             for repo in repos
         ]
-    
-    # ==================== ISSUES OPERATIONS ====================
-    
+
+    # ==================== ISSUES ====================
+
     def list_issues(self, owner: str, repo: str, state: str = "open") -> List[Dict]:
         """
-        List issues from a repository
+        List issues for a repository.
         
         Args:
-            owner: Repository owner (username or org)
-            repo: Repository name
-            state: Issue state ('open', 'closed', or 'all')
+            owner: Repository owner
+            repo:  Repository name
+            state: 'open', 'closed', or 'all'
             
         Returns:
-            List of issue objects
+            List of simplified issue objects
         """
-        endpoint = f"/repos/{owner}/{repo}/issues"
-        params = f"?state={state}"
-        issues = self._make_request("GET", endpoint + params)
-        
-        # Return simplified issue information
+        issues = self._make_request(
+            "GET",
+            f"/repos/{owner}/{repo}/issues",
+            params={"state": state}         #  Clean params dict
+        )
+
         return [
             {
                 "number": issue["number"],
@@ -125,102 +175,74 @@ class GitHubClient:
                 "user": issue["user"]["login"]
             }
             for issue in issues
+            if "pull_request" not in issue  #  GitHub issues endpoint also returns PRs — filter them out
         ]
-    
+
     def create_issue(
-        self, 
-        owner: str, 
-        repo: str, 
-        title: str, 
+        self,
+        owner: str,
+        repo: str,
+        title: str,
         body: Optional[str] = None,
         labels: Optional[List[str]] = None
     ) -> Dict:
         """
-        Create a new issue in a repository
+        Create a new issue in a repository.
+        Requires write access (token must have 'repo' scope).
         
         Args:
-            owner: Repository owner
-            repo: Repository name
-            title: Issue title
-            body: Issue description/body (optional)
-            labels: List of label names (optional)
+            owner:  Repository owner
+            repo:   Repository name
+            title:  Issue title (required)
+            body:   Issue description (optional)
+            labels: Label names to apply (optional)
             
         Returns:
             Created issue object
         """
-        endpoint = f"/repos/{owner}/{repo}/issues"
-        
-        # Prepare issue data
-        issue_data = {"title": title}
+        issue_data: Dict[str, Any] = {"title": title}
         if body:
             issue_data["body"] = body
         if labels:
             issue_data["labels"] = labels
-        
-        issue = self._make_request("POST", endpoint, data=issue_data)
-        
+
+        issue = self._make_request("POST", f"/repos/{owner}/{repo}/issues", data=issue_data)
+
         return {
             "number": issue["number"],
             "title": issue["title"],
-            "url": issue["html_url"],
             "state": issue["state"],
+            "url": issue["html_url"],
             "created_at": issue["created_at"]
         }
-    
-    # ==================== COMMITS OPERATIONS ====================
-    
-    def get_commits(
-        self, 
-        owner: str, 
-        repo: str, 
-        limit: int = 10
-    ) -> List[Dict]:
+
+    # ==================== COMMITS ====================
+
+    def get_commits(self, owner: str, repo: str, limit: int = 10) -> List[Dict]:
         """
-        Fetch recent commits from a repository
+        Fetch recent commits from a repository.
         
         Args:
             owner: Repository owner
-            repo: Repository name
-            limit: Maximum number of commits to fetch (default: 10)
+            repo:  Repository name
+            limit: Number of commits to retrieve (1–100)
             
         Returns:
-            List of commit objects
+            List of simplified commit objects
         """
-        endpoint = f"/repos/{owner}/{repo}/commits"
-        params = f"?per_page={limit}"
-        commits = self._make_request("GET", endpoint + params)
-        
-        # Return simplified commit information
+        commits = self._make_request(
+            "GET",
+            f"/repos/{owner}/{repo}/commits",
+            params={"per_page": limit}      #  Clean params dict
+        )
+
         return [
             {
-                "sha": commit["sha"][:7],  # Short SHA
-                "message": commit["commit"]["message"].split('\n')[0],  # First line only
+                "sha": commit["sha"][:7],
+                "message": commit["commit"]["message"].split("\n")[0],  # First line only
                 "author": commit["commit"]["author"]["name"],
                 "date": commit["commit"]["author"]["date"],
                 "url": commit["html_url"]
             }
             for commit in commits
         ]
-    
-    # ==================== USER INFORMATION ====================
-    
-    def get_authenticated_user(self) -> Dict:
-        """
-        Get information about the authenticated user (token owner)
-        
-        Returns:
-            User object
-        """
-        endpoint = "/user"
-        user = self._make_request("GET", endpoint)
-        
-        return {
-            "username": user["login"],
-            "name": user.get("name"),
-            "email": user.get("email"),
-            "bio": user.get("bio"),
-            "public_repos": user["public_repos"],
-            "followers": user["followers"],
-            "following": user["following"],
-            "created_at": user["created_at"]
-        }

@@ -1,35 +1,43 @@
 """
-Configuration file for GitHub Connector
-Loads environment variables and provides settings
+Configuration Management
+Loads and validates environment variables using pydantic-settings
 """
-import os
-from dotenv import load_dotenv
-
-# Load environment variables from .env file
-load_dotenv()
+from pydantic_settings import BaseSettings
+from functools import lru_cache
 
 
-class Settings:
-    """Application settings loaded from environment variables"""
-    
-    # GitHub API Configuration
-    GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
+class Settings(BaseSettings):
+    """
+    Application settings loaded from environment variables.
+    All sensitive data (tokens) must be set in .env file - never hardcoded.
+    """
+    GITHUB_TOKEN: str
     GITHUB_API_BASE_URL: str = "https://api.github.com"
-    
-    # Optional: Default GitHub username
-    GITHUB_USERNAME: str = os.getenv("GITHUB_USERNAME", "")
-    
-    def validate(self):
-        """Check if required settings are present"""
-        if not self.GITHUB_TOKEN:
+    APP_TITLE: str = "GitHub Cloud Connector"
+    APP_VERSION: str = "1.0.0"
+
+    model_config = {
+        "env_file": ".env",
+        "env_file_encoding": "utf-8"
+    }
+
+    def validate_token(self) -> None:
+        """Ensure GitHub token is not empty or placeholder"""
+        if not self.GITHUB_TOKEN or self.GITHUB_TOKEN == "your_github_token_here":
             raise ValueError(
-                "GITHUB_TOKEN not found! Please set it in .env file"
-            )
-        if self.GITHUB_TOKEN == "your_github_token_here":
-            raise ValueError(
-                "Please replace 'your_github_token_here' with your actual GitHub token in .env file"
+                "GITHUB_TOKEN is not configured. "
+                "Please set a valid Personal Access Token in your .env file."
             )
 
 
-# Create a global settings instance
-settings = Settings()
+@lru_cache()
+def get_settings() -> Settings:
+    """
+    Returns cached settings instance.
+    Using lru_cache ensures settings are loaded only once.
+    """
+    return Settings()
+
+
+# Global settings instance
+settings = get_settings()
